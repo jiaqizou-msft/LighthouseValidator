@@ -1,0 +1,38 @@
+# --- Data files (keep out of repo) ---
+*.csv
+*.json
+*.html
+*.txt
+
+# Allow the demo example CSV in data/
+!data/
+!data/*.csv
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+*.egg
+.eggs/
+*.whl
+
+# --- Virtual environments ---
+venv/
+.venv/
+env/
+.env/
+
+# --- IDE / Editor ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# --- OS ---
+Thumbs.db
+.DS_Store
+desktop.ini
