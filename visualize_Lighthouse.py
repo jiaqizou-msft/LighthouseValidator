@@ -1,5 +1,6 @@
 import pandas as pd
 import altair as alt
+import json
 import sys
 import os
 import webbrowser
@@ -8,6 +9,9 @@ import tkinter as tk
 from tkinter import filedialog, scrolledtext, messagebox
 
 # --- Configuration ---
+
+# Disable Altair's 5000 row limit
+alt.data_transformers.disable_max_rows()
 
 # 1. Validation Rules for ALS and Backlight Setting (Display)
 LEVEL_RULES = {
@@ -134,69 +138,155 @@ def perform_analysis(file_path):
     
     summary_text = "\n".join(summary)
 
+    # --- Add validation status back to df for failure highlighting ---
+    df['Status'] = 'Skipped'
+    df['Fail_Reason'] = ''
+    df.loc[df_valid.index, 'Status'] = [r['Status'] for r in results]
+    df.loc[df_valid.index, 'Fail_Reason'] = [r['Reasons'] for r in results]
+
+    # Keep only columns needed for visualization to reduce HTML size
+    df = df[['Time_Rel', 'ALS', 'Lux Value', 'Display', 'Level', 'Phase', 'Status', 'Fail_Reason']].copy()
+
     # Visualization Generation
-    # Note: We limit rows for visualization if data is huge to prevent browser crashes, 
-    # but for ~2500 rows it is fine.
-    
     base = alt.Chart(df).encode(x=alt.X('Time_Rel:Q', title='Time (s)'))
     brush = alt.selection_interval(encodings=['x'], name='brush_select')
 
-    # Timeline plots (ALS and Lux Value support zoom)
+    # 1. ALS plot (brush selector lives here)
     c_als = base.mark_line(color='#1f77b4').encode(
-        y=alt.Y('ALS:Q', title='ALS'), tooltip=['Time_Rel', 'ALS', 'Level']
-    ).properties(height=100, width=600, title='ALS').add_selection(brush).interactive()
+        y=alt.Y('ALS:Q', title='ALS'),
+        tooltip=['Time_Rel', 'ALS', 'Level']
+    ).properties(height=150, width=700, title='ALS').add_selection(brush).interactive()
 
+    # 2. Lux Value plot (Backlight measured from LightCube)
     c_lux = base.mark_line(color='#ff7f0e').encode(
-        y=alt.Y('Lux Value:Q', title='Lux Value'), tooltip=['Time_Rel', 'Lux Value']
-    ).properties(height=100, width=600, title='Lux Value').transform_filter(brush).interactive()
+        y=alt.Y('Lux Value:Q', title='Lux Value'),
+        tooltip=['Time_Rel', 'Lux Value', 'Level']
+    ).properties(height=150, width=700, title='Lux Value (Backlight from LightCube)').transform_filter(brush).interactive()
 
+    # 3. Combined ALS + Lux Value (shared Y-axis, zoom together)
+    # Use transform_fold to avoid doubling data rows
+    c_combined = alt.Chart(df).transform_fold(
+        ['ALS', 'Lux Value'],
+        as_=['Signal', 'Value']
+    ).mark_line().encode(
+        x=alt.X('Time_Rel:Q', title='Time (s)'),
+        y=alt.Y('Value:Q', title='ALS / Lux Value'),
+        color=alt.Color('Signal:N', scale=alt.Scale(
+            domain=['ALS', 'Lux Value'],
+            range=['#1f77b4', '#ff7f0e']
+        )),
+        tooltip=['Time_Rel', 'Signal:N', 'Value:Q', 'Level']
+    ).properties(height=200, width=700, title='Combined: ALS & Lux Value').transform_filter(brush).interactive()
+
+    # Display timeline
     c_disp = base.mark_line(color='#2ca02c').encode(
         y=alt.Y('Display:Q', title='Display'), tooltip=['Time_Rel', 'Display']
-    ).properties(height=100, width=600, title='Display').transform_filter(brush)
-    
+    ).properties(height=100, width=700, title='Display').transform_filter(brush)
+
+    # Level timeline
     c_lvl = base.mark_line(color='#d62728').encode(
         y=alt.Y('Level:Q', title='Level'), tooltip=['Time_Rel', 'Level']
-    ).properties(height=100, width=600, title='Level').transform_filter(brush)
+    ).properties(height=100, width=700, title='Level').transform_filter(brush)
 
-    timeline = alt.vconcat(c_als, c_lux, c_disp, c_lvl).resolve_scale(x='shared')
+    timeline = alt.vconcat(c_als, c_lux, c_combined, c_disp, c_lvl)
 
-    # Scatter Plots - separated by Ascend/Descend
-    df_asc = df[df['Phase'] == 'Ascend']
-    df_desc = df[df['Phase'] == 'Descend']
+    # --- Failure Highlight Plot ---
+    fail_count = (df['Status'] == 'Fail').sum()
+    if fail_count > 0:
+        fail_bg = alt.Chart(df).mark_line(color='#cccccc', strokeWidth=1).encode(
+            x=alt.X('Time_Rel:Q', title='Time (s)'),
+            y=alt.Y('Lux Value:Q', title='Lux Value')
+        )
+        fail_points = alt.Chart(df).transform_filter(
+            alt.FieldEqualPredicate(field='Status', equal='Fail')
+        ).mark_point(
+            color='red', size=80, filled=True, opacity=0.7
+        ).encode(
+            x=alt.X('Time_Rel:Q', title='Time (s)'),
+            y=alt.Y('Lux Value:Q', title='Lux Value'),
+            tooltip=['Time_Rel', 'ALS', 'Lux Value', 'Level', 'Fail_Reason']
+        )
+        fail_chart = alt.layer(fail_bg, fail_points).properties(
+            height=180, width=700,
+            title=f'Validation Failures ({fail_count} points)'
+        ).interactive()
+    else:
+        fail_chart = alt.Chart(pd.DataFrame({'x': [0]})).mark_text(
+            text='No validation failures!', fontSize=20, color='green'
+        ).encode(x=alt.value(350), y=alt.value(50)).properties(
+            height=100, width=700, title='Validation Failures'
+        )
 
-    # Lux Value vs ALS
-    scatter_lux_asc = alt.Chart(df_asc).mark_circle(size=50, opacity=0.5).encode(
-        x=alt.X('ALS:Q', title='ALS'),
-        y=alt.Y('Lux Value:Q', title='Lux Value'),
-        color=alt.Color('Level:N'),
-        tooltip=['ALS', 'Lux Value', 'Level']
-    ).properties(width=280, height=250, title='Lux Value vs ALS (Ascend)').interactive()
+    chart = (timeline & fail_chart)
 
-    scatter_lux_desc = alt.Chart(df_desc).mark_circle(size=50, opacity=0.5).encode(
-        x=alt.X('ALS:Q', title='ALS'),
-        y=alt.Y('Lux Value:Q', title='Lux Value'),
-        color=alt.Color('Level:N'),
-        tooltip=['ALS', 'Lux Value', 'Level']
-    ).properties(width=280, height=250, title='Lux Value vs ALS (Descend)').interactive()
-
-    # Level vs ALS
-    scatter_lvl_asc = alt.Chart(df_asc).mark_circle(size=50, opacity=0.5).encode(
-        x=alt.X('ALS:Q', title='ALS'),
-        y=alt.Y('Level:Q', title='Level'),
-        color=alt.Color('Level:N'),
-        tooltip=['ALS', 'Level']
-    ).properties(width=280, height=250, title='Level vs ALS (Ascend)').interactive()
-
-    scatter_lvl_desc = alt.Chart(df_desc).mark_circle(size=50, opacity=0.5).encode(
-        x=alt.X('ALS:Q', title='ALS'),
-        y=alt.Y('Level:Q', title='Level'),
-        color=alt.Color('Level:N'),
-        tooltip=['ALS', 'Level']
-    ).properties(width=280, height=250, title='Level vs ALS (Descend)').interactive()
-
-    chart = timeline & (scatter_lux_asc | scatter_lux_desc) & (scatter_lvl_asc | scatter_lvl_desc)
-    
     return summary_text, chart
+
+
+def save_report_html(chart, summary_text, output_path):
+    """Save a full HTML report with embedded Vega chart, lookup table, and summary."""
+    spec_json = chart.to_json()
+    summary_escaped = summary_text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Lighthouse Validation Report</title>
+<script src="https://cdn.jsdelivr.net/npm/vega@5"></script>
+<script src="https://cdn.jsdelivr.net/npm/vega-lite@5"></script>
+<script src="https://cdn.jsdelivr.net/npm/vega-embed@6"></script>
+<style>
+  body {{ font-family: Arial, sans-serif; margin: 30px; background: #fafafa; }}
+  h1 {{ color: #222; border-bottom: 2px solid #333; padding-bottom: 8px; }}
+  h2 {{ color: #444; margin-top: 30px; }}
+  .summary-box {{ background: #f0f0f0; padding: 18px; border-radius: 6px;
+                  white-space: pre-wrap; font-family: 'Consolas', monospace;
+                  font-size: 13px; line-height: 1.5; border: 1px solid #ccc; }}
+  .lookup-table {{ border-collapse: collapse; margin: 12px 0; }}
+  .lookup-table th {{ background: #4a4a2a; color: #fff; padding: 8px 16px; }}
+  .lookup-table td {{ border: 1px solid #bbb; padding: 6px 16px; text-align: center; }}
+  .lookup-table tr:nth-child(even) {{ background: #f5f5f5; }}
+  .lookup-table tr:hover {{ background: #e8e8d8; }}
+  .section {{ display: flex; gap: 40px; flex-wrap: wrap; align-items: flex-start; }}
+  #vis {{ margin-top: 20px; }}
+</style>
+</head>
+<body>
+<h1>Lighthouse Validation Report</h1>
+<p>Generated: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}</p>
+
+<div class="section">
+<div>
+<h2>Validation Summary</h2>
+<div class="summary-box">{summary_escaped}</div>
+</div>
+
+<div>
+<h2>ALS Lookup Table</h2>
+<table class="lookup-table">
+  <tr><th>Level</th><th>ALS (min)</th><th>ALS (max)</th><th>Backlight Lux</th></tr>
+  <tr><td>1</td><td>0</td><td>6</td><td>35%</td></tr>
+  <tr><td>2</td><td>5</td><td>15</td><td>52%</td></tr>
+  <tr><td>3</td><td>12</td><td>32</td><td>70%</td></tr>
+  <tr><td>4</td><td>30</td><td>45</td><td>88%</td></tr>
+  <tr><td>5</td><td>40</td><td>100</td><td>100%</td></tr>
+  <tr><td>4</td><td>95</td><td>110</td><td>88%</td></tr>
+  <tr><td>3</td><td>105</td><td>160</td><td>70%</td></tr>
+  <tr><td>2</td><td>155</td><td>205</td><td>52%</td></tr>
+  <tr><td>0</td><td>200</td><td>300</td><td>0%</td></tr>
+</table>
+</div>
+</div>
+
+<h2>Interactive Charts</h2>
+<div id="vis"></div>
+<script>
+  var spec = {spec_json};
+  vegaEmbed('#vis', spec, {{actions: true}}).catch(console.error);
+</script>
+</body>
+</html>"""
+    with open(output_path, 'w', encoding='utf-8') as f:
+        f.write(html)
 
 # --- GUI Application ---
 
@@ -248,15 +338,15 @@ class LighthouseAnalyzerGUI:
         summary_file = f"{base_name}_{timestamp}_summary.txt"
 
         if chart:
-            # Save Chart
+            # Save Chart + Summary + Lookup Table as full HTML report
             try:
-                chart.save(self.current_chart_file)
+                save_report_html(chart, summary, self.current_chart_file)
                 with open(summary_file, 'w') as f:
                     f.write(summary)
                 self.btn_show_viz.config(state=tk.NORMAL)
                 messagebox.showinfo("Success", f"Analysis complete.\nReport: {self.current_chart_file}\nSummary: {summary_file}\nClick 'Open Interactive Charts' to view graphs.")
             except Exception as e:
-                messagebox.showerror("Error", f"Failed to save chart: {e}")
+                messagebox.showerror("Error", f"Failed to save report: {e}")
         else:
             self.btn_show_viz.config(state=tk.DISABLED)
 
@@ -277,10 +367,10 @@ if __name__ == "__main__":
             base_name = os.path.splitext(os.path.basename(sys.argv[1]))[0]
             chart_file = f"{base_name}_{timestamp}_report.html"
             summary_file = f"{base_name}_{timestamp}_summary.txt"
-            c.save(chart_file)
+            save_report_html(c, s, chart_file)
             with open(summary_file, 'w') as f:
                 f.write(s)
-            print(f"Chart saved to {chart_file}")
+            print(f"Report saved to {chart_file}")
             print(f"Summary saved to {summary_file}")
     else:
         root = tk.Tk()
