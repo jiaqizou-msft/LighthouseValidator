@@ -15,7 +15,7 @@ alt.data_transformers.disable_max_rows()
 
 # 1. Validation Rules for ALS and Backlight Setting (Display)
 LEVEL_RULES = {
-    0: {'als_ranges': [(200, 300)], 'backlight_target': 0},
+    0: {'als_ranges': [(200, float('inf'))], 'backlight_target': 0},
     1: {'als_ranges': [(0, 6)],     'backlight_target': 35},
     2: {'als_ranges': [(5, 15), (155, 205)], 'backlight_target': 52},
     3: {'als_ranges': [(12, 32), (105, 160)], 'backlight_target': 70},
@@ -88,7 +88,7 @@ def perform_analysis(file_path):
             rule = LEVEL_RULES[lvl]
             # Check ALS
             if not any(r[0] <= als <= r[1] for r in rule['als_ranges']):
-                ranges = ", ".join([f"[{r[0]}-{r[1]}]" for r in rule['als_ranges']])
+                ranges = ", ".join([f"[{r[0]}-{'∞' if r[1] == float('inf') else r[1]}]" for r in rule['als_ranges']])
                 reasons.append(f"ALS {als} not in {ranges}")
             # Check Lux Value against target
             tgt = LUX_TARGETS.get(lvl)
@@ -272,7 +272,7 @@ def save_report_html(chart, summary_text, output_path):
   <tr><td>4</td><td>95</td><td>110</td><td>88%</td></tr>
   <tr><td>3</td><td>105</td><td>160</td><td>70%</td></tr>
   <tr><td>2</td><td>155</td><td>205</td><td>52%</td></tr>
-  <tr><td>0</td><td>200</td><td>300</td><td>0%</td></tr>
+  <tr><td>0</td><td>200</td><td>&infin;</td><td>0%</td></tr>
 </table>
 </div>
 </div>
