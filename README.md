@@ -27,7 +27,10 @@ The Lighthouse test procedure ramps the ALS through ascending and descending bri
 ## Validation Rules
 
 - **ALS Range**: Each Level has one or more valid ALS ranges. A reading outside all ranges for its Level is a failure.
-- **Lux Value**: Compared against the target for each Level with a ±5 absolute tolerance.
+- **Lux Value (3-Tier)**:
+  - 🟢 **Pass (green)**: Error ≤ 5% from target
+  - 🟠 **Warning (orange)**: Error between 5–10% from target
+  - 🔴 **Fail (red)**: Error > 10% from target
 - **First 10 seconds**: Excluded from validation to allow sensor stabilization.
 - **Phase Detection**: Automatically splits data into Ascend (rising levels) and Descend (falling levels) at the first peak.
 
@@ -39,7 +42,7 @@ The Lighthouse test procedure ramps the ALS through ascending and descending bri
   - Combined ALS & Lux Value overlay (shared Y-axis)
   - Display (backlight setting) over time
   - Level over time
-- **Failure Highlight Plot**: Red markers on every data point that failed validation, with hover tooltips showing the failure reason
+- **Validation Highlight Plot**: Color-coded scatter plot showing all validated points — green (pass), orange (warning), red (fail) — over a gray Lux Value trace, with hover tooltips showing the failure reason
 - **Embedded HTML Report**: Self-contained `.html` file with validation summary, ALS lookup table, and all interactive charts
 - **Per-Phase Summary**: Separate pass/fail statistics for Ascend and Descend phases
 - **DateTime-Stamped Output**: Reports and summaries named with `{csvname}_{YYYYMMDD_HHMMSS}_report.html`

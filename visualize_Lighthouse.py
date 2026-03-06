@@ -33,7 +33,8 @@ LUX_TARGETS = {
     4: 88,
     5: 100
 }
-LUX_TOLERANCE = 5
+LUX_TOLERANCE_WARN = 5    # Orange threshold (5-10%)
+LUX_TOLERANCE_FAIL = 10   # Red threshold (>10%)
 
 # --- Analysis Logic ---
 
@@ -80,23 +81,31 @@ def perform_analysis(file_path):
         lux = row['Lux Value']
         
         reasons = []
+        status = 'Pass'
 
         # Check Level
         if lvl not in LEVEL_RULES:
             reasons.append(f"Undefined Level {lvl}")
+            status = 'Fail'
         else:
             rule = LEVEL_RULES[lvl]
             # Check ALS
             if not any(r[0] <= als <= r[1] for r in rule['als_ranges']):
-                ranges = ", ".join([f"[{r[0]}-{'∞' if r[1] == float('inf') else r[1]}]" for r in rule['als_ranges']])
+                ranges = ", ".join([f"[{r[0]}-{'inf' if r[1] == float('inf') else r[1]}]" for r in rule['als_ranges']])
                 reasons.append(f"ALS {als} not in {ranges}")
-            # Check Lux Value against target
+                status = 'Fail'
+            # Check Lux Value against target (3-tier)
             tgt = LUX_TARGETS.get(lvl)
             if tgt is not None:
-                if not (tgt - LUX_TOLERANCE <= lux <= tgt + LUX_TOLERANCE):
-                    reasons.append(f"Lux {lux} not in [{tgt-LUX_TOLERANCE}, {tgt+LUX_TOLERANCE}]")
+                lux_error = abs(lux - tgt)
+                if lux_error > LUX_TOLERANCE_FAIL:
+                    reasons.append(f"Lux {lux} error {lux_error:.1f} > {LUX_TOLERANCE_FAIL} (target {tgt})")
+                    status = 'Fail'
+                elif lux_error > LUX_TOLERANCE_WARN:
+                    reasons.append(f"Lux {lux} error {lux_error:.1f} > {LUX_TOLERANCE_WARN} (target {tgt})")
+                    if status == 'Pass':
+                        status = 'Warning'
         
-        status = "Fail" if reasons else "Pass"
         results.append({'Status': status, 'Reasons': "; ".join(reasons), 'Phase': row['Phase']})
 
     results_df = pd.DataFrame(results)
@@ -104,15 +113,18 @@ def perform_analysis(file_path):
     # Summary Generation
     total = len(results_df)
     passed = len(results_df[results_df['Status'] == 'Pass'])
-    failed = total - passed
+    warned = len(results_df[results_df['Status'] == 'Warning'])
+    failed = len(results_df[results_df['Status'] == 'Fail'])
     
     summary = []
     summary.append(f"FILE: {os.path.basename(file_path)}")
     summary.append(f"(First 10 seconds excluded from validation)")
+    summary.append(f"  Green: <={LUX_TOLERANCE_WARN}% error | Orange: {LUX_TOLERANCE_WARN}-{LUX_TOLERANCE_FAIL}% | Red: >{LUX_TOLERANCE_FAIL}%")
     summary.append("-" * 40)
     summary.append(f"Total Rows: {total}")
-    summary.append(f"Passed:     {passed} ({passed/total*100:.1f}%)")
-    summary.append(f"Failed:     {failed} ({failed/total*100:.1f}%)")
+    summary.append(f"Passed:     {passed} ({passed/total*100:.1f}%)  [green]")
+    summary.append(f"Warnings:   {warned} ({warned/total*100:.1f}%)  [orange]")
+    summary.append(f"Failed:     {failed} ({failed/total*100:.1f}%)  [red]")
     summary.append("-" * 40)
     
     # Per-phase summary
@@ -121,20 +133,27 @@ def perform_analysis(file_path):
         if len(phase_results) > 0:
             p_total = len(phase_results)
             p_passed = len(phase_results[phase_results['Status'] == 'Pass'])
-            p_failed = p_total - p_passed
-            summary.append(f"\n[{phase}] Rows: {p_total} | Passed: {p_passed} ({p_passed/p_total*100:.1f}%) | Failed: {p_failed} ({p_failed/p_total*100:.1f}%)")
-            if p_failed > 0:
-                freq = phase_results[phase_results['Status']=='Fail']['Reasons'].value_counts().head(5)
+            p_warned = len(phase_results[phase_results['Status'] == 'Warning'])
+            p_failed = len(phase_results[phase_results['Status'] == 'Fail'])
+            summary.append(f"\n[{phase}] Rows: {p_total} | Pass: {p_passed} ({p_passed/p_total*100:.1f}%) | Warn: {p_warned} ({p_warned/p_total*100:.1f}%) | Fail: {p_failed} ({p_failed/p_total*100:.1f}%)")
+            p_issues = phase_results[phase_results['Status'].isin(['Fail', 'Warning'])]
+            if len(p_issues) > 0:
+                freq = p_issues['Reasons'].value_counts().head(5)
                 for reason, count in freq.items():
                     summary.append(f"  [{count}] {reason}")
     
-    if failed > 0:
+    if failed > 0 or warned > 0:
         summary.append(f"\n{'='*40}")
-        summary.append("ALL TOP FAILURE REASONS:")
-        freq = results_df[results_df['Status']=='Fail']['Reasons'].value_counts().head(10)
-        summary.append(freq.to_string())
+        if failed > 0:
+            summary.append("TOP FAILURE REASONS (red):")
+            freq = results_df[results_df['Status']=='Fail']['Reasons'].value_counts().head(10)
+            summary.append(freq.to_string())
+        if warned > 0:
+            summary.append("\nTOP WARNING REASONS (orange):")
+            freq = results_df[results_df['Status']=='Warning']['Reasons'].value_counts().head(10)
+            summary.append(freq.to_string())
     else:
-        summary.append("\nValidation Successful!")
+        summary.append("\nAll points within 5% tolerance! Validation Successful!")
     
     summary_text = "\n".join(summary)
 
@@ -190,32 +209,35 @@ def perform_analysis(file_path):
 
     timeline = alt.vconcat(c_als, c_lux, c_combined, c_disp, c_lvl)
 
-    # --- Failure Highlight Plot ---
+    # --- Validation Highlight Plot (3-tier: red / orange / green) ---
     fail_count = (df['Status'] == 'Fail').sum()
-    if fail_count > 0:
-        fail_bg = alt.Chart(df).mark_line(color='#cccccc', strokeWidth=1).encode(
-            x=alt.X('Time_Rel:Q', title='Time (s)'),
-            y=alt.Y('Lux Value:Q', title='Lux Value')
+    warn_count = (df['Status'] == 'Warning').sum()
+    pass_count = (df['Status'] == 'Pass').sum()
+
+    # Gray background line (full Lux trace)
+    val_bg = alt.Chart(df).mark_line(color='#cccccc', strokeWidth=1).encode(
+        x=alt.X('Time_Rel:Q', title='Time (s)'),
+        y=alt.Y('Lux Value:Q', title='Lux Value')
+    )
+
+    # Separate layers per status to guarantee correct colors
+    def _status_points(status_val, color_hex):
+        return alt.Chart(df).transform_filter(
+            alt.FieldEqualPredicate(field='Status', equal=status_val)
+        ).mark_point(color=color_hex, size=60, filled=True, opacity=0.8).encode(
+            x='Time_Rel:Q',
+            y='Lux Value:Q',
+            tooltip=['Time_Rel', 'ALS', 'Lux Value', 'Level', 'Status', 'Fail_Reason']
         )
-        fail_points = alt.Chart(df).transform_filter(
-            alt.FieldEqualPredicate(field='Status', equal='Fail')
-        ).mark_point(
-            color='red', size=80, filled=True, opacity=0.7
-        ).encode(
-            x=alt.X('Time_Rel:Q', title='Time (s)'),
-            y=alt.Y('Lux Value:Q', title='Lux Value'),
-            tooltip=['Time_Rel', 'ALS', 'Lux Value', 'Level', 'Fail_Reason']
-        )
-        fail_chart = alt.layer(fail_bg, fail_points).properties(
-            height=180, width=700,
-            title=f'Validation Failures ({fail_count} points)'
-        ).interactive()
-    else:
-        fail_chart = alt.Chart(pd.DataFrame({'x': [0]})).mark_text(
-            text='No validation failures!', fontSize=20, color='green'
-        ).encode(x=alt.value(350), y=alt.value(50)).properties(
-            height=100, width=700, title='Validation Failures'
-        )
+
+    pts_pass = _status_points('Pass', '#2ca02c')     # green
+    pts_warn = _status_points('Warning', '#ff8c00')   # orange
+    pts_fail = _status_points('Fail', '#d62728')       # red
+
+    fail_chart = alt.layer(val_bg, pts_pass, pts_warn, pts_fail).properties(
+        height=200, width=700,
+        title=f'Validation Results ({pass_count} pass [green], {warn_count} warn [orange], {fail_count} fail [red])'
+    ).interactive()
 
     chart = (timeline & fail_chart)
 
@@ -341,7 +363,7 @@ class LighthouseAnalyzerGUI:
             # Save Chart + Summary + Lookup Table as full HTML report
             try:
                 save_report_html(chart, summary, self.current_chart_file)
-                with open(summary_file, 'w') as f:
+                with open(summary_file, 'w', encoding='utf-8') as f:
                     f.write(summary)
                 self.btn_show_viz.config(state=tk.NORMAL)
                 messagebox.showinfo("Success", f"Analysis complete.\nReport: {self.current_chart_file}\nSummary: {summary_file}\nClick 'Open Interactive Charts' to view graphs.")
@@ -368,7 +390,7 @@ if __name__ == "__main__":
             chart_file = f"{base_name}_{timestamp}_report.html"
             summary_file = f"{base_name}_{timestamp}_summary.txt"
             save_report_html(c, s, chart_file)
-            with open(summary_file, 'w') as f:
+            with open(summary_file, 'w', encoding='utf-8') as f:
                 f.write(s)
             print(f"Report saved to {chart_file}")
             print(f"Summary saved to {summary_file}")
